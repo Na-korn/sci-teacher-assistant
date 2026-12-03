@@ -2161,6 +2161,25 @@ _INJECTION_PATTERNS = re.compile(
     re.I
 )
 
+_CODE_RANGE_RE = re.compile(r'(\d{6})\s*xx\s*ขึ้นไป', re.I)
+
+def _build_code_range_note(context_str: str) -> str:
+    """เล่มหลักสูตรเขียนเกณฑ์วิชาเลือกแบบ "014182xx ขึ้นไป" (= รหัสตั้งแต่ 01418200 เป็นต้นไป)
+    ถ้าบอทลอกคำนี้ไปตรงๆ ผู้ใช้จะเข้าใจว่าเลือกได้แค่วิชา 2xx จึงแนบคำอธิบายช่วงรหัสให้ AI"""
+    lines = []
+    for prefix in dict.fromkeys(m.group(1) for m in _CODE_RANGE_RE.finditer(context_str or "")):
+        base, level = prefix[:-1], int(prefix[-1])
+        examples = ", ".join(f"{base}{d}xx" for d in range(level, min(level + 3, 10)))
+        lines.append(
+            f"- \"{prefix}xx ขึ้นไป\" หมายถึงรหัสวิชาตั้งแต่ {prefix}00 เป็นต้นไป "
+            f"ไม่ใช่เฉพาะวิชา {prefix}xx (รวม {examples} ฯลฯ ของสาขา ตามรายวิชาที่หลักสูตรกำหนด)"
+        )
+    if not lines:
+        return ""
+    return ("\n[หมายเหตุระบบ] การอ่านเกณฑ์รหัสวิชาในเล่มหลักสูตร:\n" + "\n".join(lines)
+            + "\nเวลาตอบเรื่องวิชาเลือก ห้ามลอกคำว่า \"xx ขึ้นไป\" ไปตรงๆ ให้อธิบายเป็นช่วงรหัสตามข้างต้น "
+              "และถ้าใน Context มีรหัสวิชาเลือกที่อยู่ในช่วงนี้ ให้ยกตัวอย่างประกอบ\n")
+
 def ask_gemini(user_message, history=None, return_debug=False):
     msg_lower = user_message.lower()
     # ดักคำทักทายและคำถามเล่นทั่วไปก่อนยิง API เพื่อประหยัดโควต้า
@@ -2337,6 +2356,7 @@ def ask_gemini(user_message, history=None, return_debug=False):
     is_all_programs_q = ret.get("is_all_programs_q", False)
 
     thai_now = get_thai_now_str()
+    code_range_note = _build_code_range_note(context_str)
     # คำถามแผนการเรียนรายปี/เทอม (กฎข้อ 10)
     #   ยังไม่รู้สาขา → ถามสาขาก่อน | รู้สาขาและเจอตาราง → ตอบรายวิชาจากตารางทันที
     plan_note = ""
@@ -2357,7 +2377,7 @@ def ask_gemini(user_message, history=None, return_debug=False):
     system = f"""{prompt}
 
 [วันเวลาปัจจุบัน]: {thai_now}
-{context_str}{faq_str}{plan_note}{calendar_status_note}
+{context_str}{faq_str}{plan_note}{code_range_note}{calendar_status_note}
 ---
 รายชื่อไฟล์ PDF ที่มีในระบบ (ใช้ชื่อเหล่านี้เท่านั้น):
 {PDF_LIST_STR}
