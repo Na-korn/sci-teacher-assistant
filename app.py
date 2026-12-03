@@ -2180,6 +2180,64 @@ def _build_code_range_note(context_str: str) -> str:
             + "\nเวลาตอบเรื่องวิชาเลือก ห้ามลอกคำว่า \"xx ขึ้นไป\" ไปตรงๆ ให้อธิบายเป็นช่วงรหัสตามข้างต้น "
               "และถ้าใน Context มีรหัสวิชาเลือกที่อยู่ในช่วงนี้ ให้ยกตัวอย่างประกอบ\n")
 
+_ELECTIVE_Q_KWS = ("วิชาเลือก", "เฉพาะเลือก", "elective")
+_ELECTIVE_HEAD_RE = re.compile(r"^\s*วิชาเฉพาะเลือก\s.*หน่วยกิต")
+_COURSE_LINE_RE = re.compile(r"^\s*(\d{8})\s+(.+?)\s+(\d\(\d-\d-\d\)|\d)\s*$")
+
+def _extract_elective_courses(context_str: str):
+    """ดึงรายการ "วิชาเฉพาะเลือก ไม่น้อยกว่า N หน่วยกิต" จากเล่มหลักสูตรใน Context
+    คืน [(รหัส, ชื่อไทย, ชื่ออังกฤษ, หน่วยกิต)] หยุดเมื่อถึงหมวดถัดไปหรือตารางแผนการศึกษา"""
+    lines = (context_str or "").splitlines()
+    courses, seen = [], set()
+    for i, line in enumerate(lines):
+        if not _ELECTIVE_HEAD_RE.match(line):
+            continue
+        for j in range(i + 1, min(i + 400, len(lines))):
+            s = lines[j].strip()
+            if re.match(r"^\(\d\)\s*หมวด|^\d\.\d\.\d|^ปีที่?\s*\d", s):
+                break
+            m = _COURSE_LINE_RE.match(s)
+            if m and m.group(1) not in seen:
+                en = ""
+                for k in (j + 1, j + 2):
+                    nxt = lines[k].strip() if k < len(lines) else ""
+                    if nxt.startswith("(") and nxt.endswith(")"):
+                        en = nxt
+                        break
+                seen.add(m.group(1))
+                courses.append((m.group(1), m.group(2).strip(), en, m.group(3)))
+    return courses
+
+def _build_elective_list_note(user_message: str, ret: dict) -> str:
+    """ถามวิชาเฉพาะเลือกของสาขาที่ระบุ: ส่งรายชื่อวิชาเฉพาะเลือกทั้งหมดจากเล่มหลักสูตรให้ AI ไล่ครบ
+    แทนการตอบแค่จำนวนหน่วยกิต (ตารางแผนการศึกษามีแค่ช่อง "วิชาเฉพาะเลือก 3(- -)" ไม่มีชื่อวิชา)"""
+    q = (user_message or "").lower()
+    if not any(k in q for k in _ELECTIVE_Q_KWS) or "เลือกเสรี" in q or not ret.get("detected_majors"):
+        return ""
+    # เล่มหลักสูตรที่ระบบเลือกมาตอบ (ไฟล์ .txt ที่มีชิ้นข้อมูลใน Context มากที่สุด)
+    # อ่านจากทั้งไฟล์ เพราะรายการวิชาเลือกอาจถูกตัดข้ามชิ้นข้อมูล (chunk ละ 8,000 ตัวอักษร)
+    txt_counts = {}
+    for d in ret.get("docs_to_use") or []:
+        src = d.get("source", "")
+        if src.lower().endswith(".txt"):
+            txt_counts[src] = txt_counts.get(src, 0) + 1
+    if not txt_counts:
+        return ""
+    best_src = max(txt_counts, key=txt_counts.get)
+    # chunk เป็นการหั่นข้อความต่อเนื่อง (text[i:i+8000]) อาจตัดกลางบรรทัด จึงต่อกลับแบบชิดกัน
+    full_text = "".join(d.get("content", "") for d in CHAT_CONTEXT if d.get("source") == best_src)
+    courses = _extract_elective_courses(full_text)
+    if len(courses) < 3:
+        return ""
+    listing = "\n".join(f"- {c} {th} {en} {cr}".replace("  ", " ") for c, th, en, cr in courses)
+    return ("\n[หมายเหตุระบบ] ผู้ใช้ถามเรื่องวิชาเฉพาะเลือก รายวิชาเฉพาะเลือกทั้งหมดตามเล่มหลักสูตร "
+            f"({len(courses)} วิชา ดึงจาก Context ด้านบน):\n{listing}\n"
+            "วิธีตอบ: ถ้าถามเป็นปี/เทอม ให้บอกจำนวนหน่วยกิตวิชาเฉพาะเลือกของเทอมนั้นจากตารางแผนก่อน "
+            "แล้วไล่รายวิชาข้างต้นให้ครบทุกวิชา (รหัส ชื่อไทย หน่วยกิต) ห้ามตัดเหลือแค่ตัวอย่าง "
+            "จัดเป็นกลุ่มตามระดับรหัส (กลุ่ม 2xx / 3xx / 4xx) ให้อ่านง่าย "
+            "บอกให้ชัดว่าเป็น \"รายวิชาเฉพาะเลือกตามเล่มหลักสูตร\" ไม่ใช่รายวิชาที่เปิดสอนในเทอมนี้ "
+            "ห้ามยืนยันว่าวิชาใดเปิดสอนเทอมไหน และแนะนำให้ตรวจสอบรายวิชาที่เปิดจริงจากระบบของสำนักทะเบียน\n")
+
 def ask_gemini(user_message, history=None, return_debug=False):
     msg_lower = user_message.lower()
     # ดักคำทักทายและคำถามเล่นทั่วไปก่อนยิง API เพื่อประหยัดโควต้า
@@ -2356,7 +2414,7 @@ def ask_gemini(user_message, history=None, return_debug=False):
     is_all_programs_q = ret.get("is_all_programs_q", False)
 
     thai_now = get_thai_now_str()
-    code_range_note = _build_code_range_note(context_str)
+    code_range_note = _build_code_range_note(context_str) + _build_elective_list_note(user_message, ret)
     # คำถามแผนการเรียนรายปี/เทอม (กฎข้อ 10)
     #   ยังไม่รู้สาขา → ถามสาขาก่อน | รู้สาขาและเจอตาราง → ตอบรายวิชาจากตารางทันที
     plan_note = ""
